@@ -31,8 +31,35 @@ const ADMIN_NICK: &str = "deathseeyou";
 #[derive(Clone)]
 struct AppState {
     db: Arc<Mutex<Connection>>,
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<BroadcastEvent>,
     online: Arc<Mutex<HashMap<i64, usize>>>,
+}
+
+#[derive(Clone)]
+enum Audience {
+    Everyone,
+    Dm([i64; 2]),
+    Channel(i64),
+}
+
+#[derive(Clone)]
+struct BroadcastEvent {
+    audience: Audience,
+    payload: String,
+}
+
+impl BroadcastEvent {
+    fn visible_to(&self, st: &AppState, user_id: i64) -> bool {
+        match self.audience {
+            Audience::Everyone => true,
+            Audience::Dm(participants) => participants.contains(&user_id),
+            Audience::Channel(channel) => st.db.lock().unwrap().query_row(
+                "SELECT EXISTS(SELECT 1 FROM channels c JOIN server_members m ON m.server_id = c.server_id WHERE c.id = ?1 AND m.user_id = ?2)",
+                params![channel, user_id],
+                |r| r.get::<_, bool>(0),
+            ).unwrap_or(false),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -84,7 +111,10 @@ fn bad(msg: &str) -> ApiErr { (StatusCode::BAD_REQUEST, msg.into()) }
 fn conflict(msg: &str) -> ApiErr { (StatusCode::CONFLICT, msg.into()) }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 }
 fn new_token() -> String { rand::thread_rng().sample_iter(&Alphanumeric).take(48).map(char::from).collect() }
-fn push(st: &AppState, v: Value) { let _ = st.tx.send(v.to_string()); }
+fn push(st: &AppState, v: Value) { push_to(st, Audience::Everyone, v); }
+fn push_to(st: &AppState, audience: Audience, v: Value) {
+    let _ = st.tx.send(BroadcastEvent { audience, payload: v.to_string() });
+}
 fn norm_handle(s: &str) -> String { s.trim().trim_start_matches('@').to_lowercase() }
 fn valid_handle(h: &str) -> bool { let n = h.chars().count(); (3..=32).contains(&n) && !h.chars().any(|c| c.is_whitespace()) }
 
@@ -293,12 +323,12 @@ fn save_message(st: &AppState, user: &User, channel: i64, text: String) -> Optio
     Some(ChatMsg { id: db.last_insert_rowid(), channel, user: user.nickname.clone(), text, ts })
 }
 
-fn save_dm(st: &AppState, user: &User, receiver: &str, text: String) -> Option<DM> {
+fn save_dm(st: &AppState, user: &User, receiver: &str, text: String) -> Option<(DM, i64)> {
     let db = st.db.lock().unwrap();
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE COALESCE(handle, lower(username)) = ?1)", params![receiver], |r| r.get::<_, bool>(0)).ok()? { return None; }
+    let receiver_id = db.query_row("SELECT id FROM users WHERE COALESCE(handle, lower(username)) = ?1", params![receiver], |r| r.get::<_, i64>(0)).ok()?;
     let ts = now();
     db.execute("INSERT INTO dms (sender, receiver, text, created_at) VALUES (?1, ?2, ?3, ?4)", params![user.handle, receiver, text, ts]).ok()?;
-    Some(DM { id: db.last_insert_rowid(), sender: user.handle.clone(), receiver: receiver.to_string(), text, ts })
+    Some((DM { id: db.last_insert_rowid(), sender: user.handle.clone(), receiver: receiver.to_string(), text, ts }, receiver_id))
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, Query(q): Query<WsQuery>, State(st): State<AppState>) -> impl IntoResponse {
@@ -315,15 +345,15 @@ async fn handle_socket(mut socket: WebSocket, st: AppState, user: User) {
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(raw))) => match serde_json::from_str::<ClientMsg>(&raw) {
                     Ok(ClientMsg::History { channel }) => { let payload = json!({ "type": "history", "channel": channel, "messages": history(&st, channel) }).to_string(); if socket.send(Message::Text(payload)).await.is_err() { break; } }
-                    Ok(ClientMsg::Send { channel, text }) => { let text = text.trim().to_string(); if !text.is_empty() && text.chars().count() <= 2000 { if let Some(m) = save_message(&st, &user, channel, text) { push(&st, json!({ "type": "message", "message": m })); } } }
+                    Ok(ClientMsg::Send { channel, text }) => { let text = text.trim().to_string(); if !text.is_empty() && text.chars().count() <= 2000 { if let Some(m) = save_message(&st, &user, channel, text) { push_to(&st, Audience::Channel(channel), json!({ "type": "message", "message": m })); } } }
                     Ok(ClientMsg::DmHistory { receiver }) => { let payload = json!({ "type": "dm_history", "with": receiver, "messages": dm_history(&st, &user.handle, &receiver) }).to_string(); if socket.send(Message::Text(payload)).await.is_err() { break; } }
-                    Ok(ClientMsg::DmSend { receiver, text }) => { let text = text.trim().to_string(); if !text.is_empty() && text.chars().count() <= 2000 { if let Some(m) = save_dm(&st, &user, &receiver, text) { push(&st, json!({ "type": "dm", "message": m })); } } }
+                    Ok(ClientMsg::DmSend { receiver, text }) => { let text = text.trim().to_string(); if !text.is_empty() && text.chars().count() <= 2000 { if let Some((m, receiver_id)) = save_dm(&st, &user, &receiver, text) { push_to(&st, Audience::Dm([user.id, receiver_id]), json!({ "type": "dm", "message": m })); } } }
                     _ => {}
                 },
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 _ => {}
             },
-            broadcasted = rx.recv() => match broadcasted { Ok(j) => { if socket.send(Message::Text(j)).await.is_err() { break; } }, Err(_) => break }
+            broadcasted = rx.recv() => match broadcasted { Ok(event) => { if event.visible_to(&st, user.id) && socket.send(Message::Text(event.payload)).await.is_err() { break; } }, Err(_) => break }
         }
     }
 
@@ -384,3 +414,5 @@ async fn main() {
     println!("Fycord слушает на {addr}");
     axum::serve(listener, app).await.unwrap();
 }
+#[cfg(test)]
+mod tests;
